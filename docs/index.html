@@ -567,14 +567,29 @@ function job(m, wi) {
   const w = pool[(wi ?? rr++) % pool.length];
   return new Promise(res => { const id = ++mid; pending.set(id, { res, msg: m }); w.postMessage(Object.assign({ id }, m)); });
 }
+// Runs SIM_FLOPS sampled flops. If raise 4x and check are then too close to call (gap under 2.5 standard errors) and
+// the error is still big enough to matter (2 se above the 0.01 close-call floor), keeps sampling in rounds until the
+// gap is resolved, the error is small, 8x the samples are used, or 8 seconds have passed.
+const REFINE_SE = 0.005, REFINE_X = 8, REFINE_MS = 8000;
+const unresolved = r => Math.abs(r.options.raise4 - r.options.check) < 2.5 * r.se && r.se > REFINE_SE;
 async function preflopMC(hole, dead, onProg) {
-  const total = pool.length ? SIM_FLOPS : 800;
-  const chunk = 250, R = 24, parts = [];
-  let done = 0;
-  const n = Math.ceil(total / chunk), tasks = [];
-  for (let i = 0; i < n; i++) tasks.push(job({ type: 'preflop', hole, dead, F: chunk, R }, i).then(a => { parts.push(a); done++; onProg && onProg(done / n); }));
-  await Promise.all(tasks);
-  return summarizeAcc(mergeAcc(parts));
+  const chunk = 250, R = 24, parts = [], t0 = performance.now();
+  const first = pool.length ? SIM_FLOPS : 800, cap = pool.length ? SIM_FLOPS * REFINE_X : first;
+  let done = 0, wi = 0;
+  const run = async (flops, prog) => {
+    const n = Math.ceil(flops / chunk), tasks = [];
+    let got = 0;
+    for (let i = 0; i < n; i++) tasks.push(job({ type: 'preflop', hole, dead, F: chunk, R }, wi++).then(a => { parts.push(a); done += chunk; got++; onProg && onProg(prog(got / n)); }));
+    await Promise.all(tasks);
+  };
+  await run(first, f => ({ p: f, refining: false }));
+  let res = summarizeAcc(mergeAcc(parts));
+  while (unresolved(res) && done < cap && performance.now() - t0 < REFINE_MS) {
+    await run(pool.length * chunk * 4, () => ({ p: done / cap, refining: true, se: res.se }));
+    res = summarizeAcc(mergeAcc(parts));
+  }
+  res.extended = done > first;
+  return res;
 }
 
 // ---------- hand ----------
@@ -611,7 +626,7 @@ function analyze() {
   if (st === 'done') return;
   const dead = exposed(), key = h.id + st + dead.join(',') + settings.pfm;
   if (h.anaKey === key) return;
-  h.anaKey = key; h.ana[st] = null; h.prog = 0;
+  h.anaKey = key; h.ana[st] = null; h.prog = null;
   h.anaP[st] = (async () => {
     let withInfo, base;
     if (st === 'preflop') {
@@ -629,6 +644,8 @@ function analyze() {
     return ana;
   })();
 }
+// Gap below which two plays count as a close call: exact streets only allow rounding, estimates allow 2 standard errors.
+const tolOf = w => w.exact ? 0.0005 : Math.max(0.01, 2 * (w.se || 0));
 const best = o => Object.keys(o).reduce((a, k) => o[k] > o[a] + 1e-12 ? k : a, Object.keys(o)[0]);
 function choose(k) {
   const h = hand, st = h.street;
@@ -645,7 +662,7 @@ function choose(k) {
 }
 function grade(h, d, ana) {
   const w = ana.withInfo, o = w.options, b = best(o), loss = o[b] - o[d.choice];
-  const thr = w.exact ? 0.0005 : Math.max(0.01, 2 * (w.se || 0));
+  const thr = tolOf(w);
   d.ana = ana; d.best = b; d.loss = loss;
   d.verdict = loss < 1e-9 ? 'best' : loss <= thr ? 'close' : 'mistake';
   if (ana.dead.length) d.baseBest = best(ana.base.options);
@@ -716,8 +733,9 @@ function verdictText(d) {
 function viewBlock(st, d, ana) {
   const h = hand;
   if (!ana) {
-    let out = `<div class="vhead"><span>${STREET[st]}</span><span>working…</span></div><p class="note">Working out the EVs…</p>`;
-    if (st === 'preflop' && exposed().length) out += `<div class="prog"><i style="width:${(h.prog * 100).toFixed(0)}%"></i></div>`;
+    const pr = h.prog || { p: 0 };
+    let out = `<div class="vhead"><span>${STREET[st]}</span><span>working…</span></div><p class="note">${pr.refining ? `Close call so far (±${pr.se.toFixed(3)}): running more samples to separate the plays…` : 'Working out the EVs…'}</p>`;
+    if (st === 'preflop' && exposed().length && settings.pfm === 'sim') out += `<div class="prog"><i style="width:${(pr.p * 100).toFixed(0)}%"></i></div>`;
     return out;
   }
   const w = ana.withInfo;
@@ -725,7 +743,12 @@ function viewBlock(st, d, ana) {
   out += optRows(ana, d && d.choice);
   if (ana.dead.length) {
     const bb = best(ana.base.options), wb = best(w.options);
-    if (bb !== wb) out += `<div class="flip">The known cards flip this: ignoring them, ${LABEL[bb]} looks best, but ${LABEL[wb]} is worth ${(w.options[wb] - w.options[bb]).toFixed(3)} more.</div>`;
+    if (bb !== wb) {
+      const g = w.options[wb] - w.options[bb], bg = (ana.base.options[bb] - ana.base.options[wb]).toFixed(3);
+      out += g > tolOf(w)
+        ? `<div class="flip">The known cards flip this: ignoring them, ${LABEL[bb]} is best by ${bg}, but with them ${LABEL[wb]} is worth ${g.toFixed(3)} more.</div>`
+        : `<div class="flip">The known cards turn this into a close call: ignoring them, ${LABEL[bb]} is best by ${bg}. With them, ${LABEL[wb]} and ${LABEL[bb]} are within ${g.toFixed(3)} of each other, inside the ±${tolOf(w).toFixed(3)} uncertainty, so either is fine.</div>`;
+    }
   }
   if (w.street === 'river') out += `<p class="note">Betting wins ${pct(w.win)}, loses ${pct(w.lose)}, ties ${pct(w.tie)}. Dealer doesn’t open ${pct(w.dnq)}.</p>`;
   if (w.street === 'flop') out += `<p class="note">Raising wins ${pct(w.win)}, loses ${pct(w.lose)}. Checking folds on ${pct(w.foldRate)} of rivers.</p>`;
@@ -736,7 +759,7 @@ function srcNote(ana) {
   if (w.exact) return 'exact';
   if (w.model) return `table, ${w.model} known`;
   if (w.table) return 'precomputed';
-  return `simulated ±${w.se.toFixed(3)}`;
+  return `simulated ±${w.se.toFixed(3)}${w.extended ? ', extended' : ''}`;
 }
 let viewSt = null;
 function autoView() {
