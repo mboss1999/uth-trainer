@@ -116,8 +116,15 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--gold)}
 .street span:last-child{text-align:right;color:var(--mute);font-variant-numeric:tabular-nums}
 .log{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-direction:column;gap:8px;max-height:460px;overflow:auto}
 .log li{background:var(--panel);border-radius:12px;padding:10px 12px;font-size:14px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center}
-.log .cards{display:flex;gap:3px;flex-wrap:wrap;align-items:center}
-.log .cards em{font-style:normal;color:var(--mute);margin:0 4px}
+.log .cards{display:flex;gap:4px 12px;flex-wrap:wrap;align-items:center;grid-column:1}
+.log .grp{display:flex;gap:3px;align-items:center;flex-wrap:nowrap}
+.log .known .grp{flex-wrap:wrap}
+.log .cards em{font-style:normal;color:var(--mute);font-size:12px;margin-right:3px;min-width:38px}
+.log .known{grid-column:1/-1}
+.log .known .card{border:2px solid var(--gold)}
+.log li p.what{color:var(--ink)}
+.log li p.fx.flip{color:var(--gold)}
+@media (max-width:400px){.log .card.sm{--cw:28px}.log .cards em{min-width:0}}
 .log li p{margin:0;grid-column:1/-1;color:var(--mute)}
 .log button,.linkbtn{background:none;border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-height:36px;font-size:13px}
 .empty{color:var(--mute);font-size:15px;margin-top:12px}
@@ -364,7 +371,15 @@ function grade(h, d, ana) {
   else {
     stats.mistakes++; s.m++;
     const shown = d.street === 'preflop' ? [] : d.street === 'flop' ? h.board.slice(0, 3) : h.board;
-    stats.log.unshift({ deck: h.deck, hole: h.hole, board: shown, street: d.street, choice: d.choice, best: b, loss, dead: ana.dead.length });
+    // What the known cards did: 'flip' if ignoring them a different play is best (by more than the uncertainty),
+    // 'same' if the right play is the same either way. baseLoss is what this choice costs ignoring them.
+    const e = { deck: h.deck, hole: h.hole, board: shown, street: d.street, choice: d.choice, best: b, loss, dead: ana.dead.length, known: ana.dead.slice() };
+    if (ana.dead.length) {
+      const bo = ana.base.options, bb = best(bo);
+      e.baseBest = bb; e.baseLoss = bo[bb] - bo[d.choice];
+      e.effect = bb !== b && bo[bb] - bo[b] > tolOf(ana.base) ? 'flip' : 'same';
+    }
+    stats.log.unshift(e);
     stats.log = stats.log.slice(0, 20);
   }
   save(); if (h === hand) render(); else renderStats();
@@ -486,7 +501,7 @@ function renderStats() {
   $('#quick').innerHTML = `<div><b>${acc}</b><span>accuracy</span></div><div><b>${perHand}</b><span>EV lost/hand</span></div><div><b>${s.net > 0 ? '+' : ''}${s.net}</b><span>net units</span></div>`;
   $('#big').innerHTML = [[s.hands, 'hands played'], [s.decisions, 'decisions'], [s.mistakes, 'mistakes'], [s.evLost.toFixed(2), 'antes of EV lost']].map(([v, l]) => `<div><b>${v}</b><span>${l}</span></div>`).join('');
   $('#streets').innerHTML = ['preflop', 'flop', 'river'].map(k => { const b = s.by[k], r = b.n ? b.m / b.n : 0; return `<div class="street"><span>${k === 'river' ? 'River' : STREET[k]}</span><span class="bar"><i style="width:${r * 100}%"></i></span><span>${b.m}/${b.n} · −${b.lost.toFixed(2)}</span></div>`; }).join('');
-  $('#log').innerHTML = s.log.length ? s.log.map((e, i) => `<li><div class="cards">${e.hole.map(c => card(c, { sm: 1 })).join('')}${e.board.length ? '<em>board</em>' + e.board.map(c => card(c, { sm: 1 })).join('') : ''}</div><button data-log="${i}">Replay</button><p>${STREET[e.street]}: ${LABEL[e.choice]}, best was ${LABEL[e.best]} (−${e.loss.toFixed(3)})${e.dead ? ` · ${e.dead} cards seen` : ''}</p></li>`).join('') : '<li class="empty" style="background:none;display:block;padding:0">No mistakes yet. Ones you make land here, with a replay button.</li>';
+  $('#log').innerHTML = s.log.length ? s.log.map(logEntry).join('') : '<li class="empty" style="background:none;display:block;padding:0">No mistakes yet. Ones you make land here, with a replay button.</li>';
 }
 // Expected value per hand of optimal play for k known cards. k = 0 and 1 come straight from the table (exact up to
 // its sampling); k >= 2 averages the additive model over every starting hand and 64 random known sets per hand.
@@ -519,6 +534,19 @@ function edgeCurve() {
     out.push(sum / hands.length);
   }
   return out;
+}
+// One mistake-log entry: your cards and the board on one row, the known cards on another, then the decision and
+// what the known cards did to it. Older entries only have a count of known cards.
+function logEntry(e, i) {
+  const sm = c => card(c, { sm: 1 }), grp = (label, cs) => `<span class="grp"><em>${label}</em>${cs.map(sm).join('')}</span>`;
+  let known = '', effect = '';
+  if (e.known && e.known.length) known = `<div class="cards known">${grp('Known', e.known)}</div>`;
+  else if (e.dead) known = `<p>${e.dead} known card${e.dead > 1 ? 's' : ''}</p>`;
+  if (e.effect === 'flip') effect = e.choice === e.baseBest
+    ? `<p class="fx flip">The known cards changed the right play. Ignoring them, ${LABEL[e.choice]} was best, so you played as if you hadn't seen them.</p>`
+    : `<p class="fx flip">The known cards changed the right play: ignoring them, ${LABEL[e.baseBest]} was best.</p>`;
+  else if (e.effect === 'same') effect = `<p class="fx">The known cards didn't change the right play. Ignoring them, this would cost ${e.baseLoss.toFixed(3)} instead.</p>`;
+  return `<li><div class="cards">${grp('You', e.hole)}${e.board.length ? grp('Board', e.board) : ''}</div><button data-log="${i}">Replay</button>${known}<p class="what">${STREET[e.street]}: you chose ${LABEL[e.choice]}, best was ${LABEL[e.best]} (−${e.loss.toFixed(3)})</p>${effect}</li>`;
 }
 function renderEdge() {
   if (!EDGE) EDGE = edgeCurve();
