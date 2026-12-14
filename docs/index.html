@@ -580,17 +580,20 @@ async function preflopMC(hole, dead, onProg) {
 // ---------- hand ----------
 let hand = null, handId = 0;
 function shuffled() { const d = [...Array(52).keys()]; for (let i = 51; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [d[i], d[j]] = [d[j], d[i]]; } return d; }
-function newHand(deck) {
+// k: how many of the others' cards are known this hand. A replay passes the hand's own k; otherwise it comes from
+// the setting, which is a number or 'r' for a new random count (0 to all of them) every hand.
+function newHand(deck, k) {
   deck = deck || shuffled();
   const n = settings.players, others = [];
+  if (k == null) k = settings.known === 'r' ? Math.floor(Math.random() * (2 * n + 1)) : settings.known;
   for (let i = 0; i < n; i++) others.push([deck[9 + 2 * i], deck[10 + 2 * i]]);
   viewSt = null;
-  hand = { id: ++handId, deck, hole: [deck[0], deck[1]], dealer: [deck[2], deck[3]], board: deck.slice(4, 9), others, street: 'preflop', play: 0, folded: false, decisions: [], ana: {}, anaP: {}, prog: 0, result: null };
+  hand = { id: ++handId, deck, hole: [deck[0], deck[1]], dealer: [deck[2], deck[3]], board: deck.slice(4, 9), others, k: Math.min(k, 2 * n), street: 'preflop', play: 0, folded: false, decisions: [], ana: {}, anaP: {}, prog: 0, result: null };
   analyze();
   render();
 }
 function knownSlots() {
-  const n = hand.others.length, k = Math.min(settings.known, 2 * n), out = [];
+  const n = hand.others.length, k = hand.k, out = [];
   for (let j = 0; j < k; j++) out.push([j % n, j < n ? 0 : 1]);
   return out;
 }
@@ -804,9 +807,11 @@ function edgeCurve() {
 }
 function renderEdge() {
   if (!EDGE) EDGE = edgeCurve();
-  const mx = Math.max(...EDGE.map(Math.abs)), k = settings.known;
+  const mx = Math.max(...EDGE.map(Math.abs)), rand = settings.known === 'r', top = 2 * settings.players, k = rand ? -1 : settings.known;
   $('#edge').innerHTML = EDGE.map((v, i) => `<div class="${i === k ? 'cur' : ''}"><span>${i} known</span><span class="bar"><i class="${v > 0 ? 'pos' : ''}" style="width:${Math.abs(v) / mx * 100}%"></i></span><span>${(v >= 0 ? '+' : '−') + Math.abs(100 * v).toFixed(2)}%</span></div>`).join('');
   const gain = (EDGE[k] - EDGE[0]) * 100;
+  const avg = EDGE.slice(0, top + 1).reduce((a, b) => a + b, 0) / (top + 1);
+  if (rand) { $('#edgeNote').textContent = `Random each hand (0 to ${top} known, equally likely): about ${(avg >= 0 ? '+' : '−') + Math.abs(100 * avg).toFixed(2)}% per hand on average, ${((avg - EDGE[0]) * 100).toFixed(1)} antes per 100 hands better than knowing none. Two or more known cards are estimated from the single-card table.`; return; }
   $('#edgeNote').textContent = k ? `Knowing ${k} card${k > 1 ? 's' : ''} is worth about ${gain.toFixed(1)} antes per 100 hands over knowing none, if you use them perfectly. Two or more known cards are estimated from the single-card table.` : 'Set how many cards you know in Settings to highlight a row. Two or more known cards are estimated from the single-card table.';
 }
 let chartFor = null;
@@ -830,8 +835,8 @@ document.addEventListener('click', e => {
   else if (t.dataset.view) { viewSt = t.dataset.view; renderPanel(); }
   else if (t.id === 'quick' || t.id === 'toStats') { $('#settings').open = false; $('#stats').scrollIntoView({ behavior: 'smooth' }); }
   else if (t.dataset.act === 'next') newHand();
-  else if (t.dataset.act === 'replay') newHand(hand.deck);
-  else if (t.dataset.log != null) { newHand(stats.log[+t.dataset.log].deck); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+  else if (t.dataset.act === 'replay') newHand(hand.deck, hand.k);
+  else if (t.dataset.log != null) { const e = stats.log[+t.dataset.log]; newHand(e.deck, e.dead || 0); window.scrollTo({ top: 0, behavior: 'smooth' }); }
   else if (t.id === 'reset') {
     if (t.dataset.arm) { stats = freshStats(); save(); render(); t.textContent = 'Reset stats'; delete t.dataset.arm; }
     else { t.dataset.arm = 1; t.textContent = 'Click again to reset'; setTimeout(() => { t.textContent = 'Reset stats'; delete t.dataset.arm; }, 3000); }
@@ -841,18 +846,19 @@ document.addEventListener('pointerdown', e => { const st = $('#settings'); if (s
 document.addEventListener('keydown', e => {
   if (e.target.matches('select,input:not([type=checkbox])') || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (hand.street === 'done') { if (k === 'n' || k === ' ' || k === 'enter') { e.preventDefault(); newHand(); } else if (k === 'r') newHand(hand.deck); return; }
+  if (hand.street === 'done') { if (k === 'n' || k === ' ' || k === 'enter') { e.preventDefault(); newHand(); } else if (k === 'r') newHand(hand.deck, hand.k); return; }
   const m = OPTS[hand.street].find(o => o[2].toLowerCase() === k);
   if (m) { e.preventDefault(); choose(m[0]); }
 });
 function knownOptions() {
-  const mx = 2 * settings.players; settings.known = Math.min(settings.known, mx);
-  $('#known').innerHTML = Array.from({ length: mx + 1 }, (_, i) => `<option value="${i}">${i}</option>`).join('');
+  const mx = 2 * settings.players;
+  if (settings.known !== 'r') settings.known = Math.min(settings.known, mx);
+  $('#known').innerHTML = Array.from({ length: mx + 1 }, (_, i) => `<option value="${i}">${i}</option>`).join('') + `<option value="r">Random each hand</option>`;
   $('#known').value = settings.known;
 }
 const fresh = () => hand.street === 'preflop' && !hand.decisions.length;
-$('#players').addEventListener('change', e => { settings.players = +e.target.value; knownOptions(); save(); newHand(fresh() ? hand.deck : undefined); });
-$('#known').addEventListener('change', e => { settings.known = +e.target.value; save(); if (fresh()) { hand.anaKey = null; analyze(); render(); } else newHand(); if (EDGE) renderEdge(); });
+$('#players').addEventListener('change', e => { settings.players = +e.target.value; knownOptions(); save(); newHand(fresh() ? hand.deck : undefined); if (EDGE) renderEdge(); });
+$('#known').addEventListener('change', e => { settings.known = e.target.value === 'r' ? 'r' : +e.target.value; save(); newHand(fresh() ? hand.deck : undefined); if (EDGE) renderEdge(); });
 $('#hints').addEventListener('change', e => { settings.hints = e.target.checked; save(); render(); });
 $('#pfm').addEventListener('change', e => { settings.pfm = e.target.value; save(); if (fresh()) { hand.anaKey = null; analyze(); render(); } });
 
