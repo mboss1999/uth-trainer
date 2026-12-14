@@ -1,4 +1,4 @@
-// Offline cache for the UTH trainer. VERSION is replaced at build time.
+// Offline cache for the UTH trainer. The cache name below is stamped at build time.
 const CACHE = 'uth-VERSION';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
