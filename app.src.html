@@ -111,6 +111,7 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--gold)}
 .big div{background:var(--panel);border-radius:14px;padding:12px 14px}
 .big b{display:block;font:700 34px/1 "Barlow Condensed",sans-serif}
 .big span{font-size:13px;color:var(--mute)}
+.big .note{grid-column:1/-1;margin:0}
 .street{display:grid;grid-template-columns:5.5em minmax(0,1fr) 7.5em;gap:10px;align-items:center;font-size:14px;margin:6px 0}
 .street .bar{height:10px;border-radius:5px;background:rgba(255,255,255,.08);overflow:hidden}.street .bar i{display:block;height:100%;background:var(--bad)}
 .street span:last-child{text-align:right;color:var(--mute);font-variant-numeric:tabular-nums}
@@ -144,7 +145,7 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--gold)}
 footer{padding:20px 0 max(30px,env(safe-area-inset-bottom));color:var(--mute);font-size:13px}
 @media(max-width:599px){h1{font-size:24px}.quick{gap:10px}.quick b{font-size:17px}.quick span{font-size:11px}.settings summary{padding:0 10px;font-size:14px}.bar{gap:8px}.felt{border-width:8px;border-radius:26px;padding:8px 8px 10px}.spot{width:40px}.spot .chip{width:32px;height:32px;font-size:13px;border-width:3px}.btn{font-size:16px}.opts{font-size:14px}}
 @media(max-height:640px){.app{gap:6px}.panel{min-height:0;padding:8px 10px;gap:4px}.panel .note{display:none}.tabs button{min-height:30px}.felt{padding:6px 8px 8px}.btn{min-height:42px}.seat span{line-height:1.2}.spot{height:48px}.spot .chip{width:28px;height:28px}}
-@media(max-width:400px){.quick div:nth-child(3){display:none}}
+@media(max-width:400px){.quick div:nth-child(1){display:none}}
 </style></head><body>
 <div class="app">
   <header class="bar">
@@ -237,7 +238,7 @@ const SIM_FLOPS = 6000;
 
 // ---------- persistence ----------
 const store = { get(k, d) { try { const v = localStorage.getItem('uth.' + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }, set(k, v) { try { localStorage.setItem('uth.' + k, JSON.stringify(v)); } catch (e) { } } };
-const freshStats = () => ({ hands: 0, decisions: 0, best: 0, close: 0, mistakes: 0, evLost: 0, net: 0, by: { preflop: { n: 0, m: 0, lost: 0 }, flop: { n: 0, m: 0, lost: 0 }, river: { n: 0, m: 0, lost: 0 } }, log: [] });
+const freshStats = () => ({ hands: 0, decisions: 0, best: 0, close: 0, mistakes: 0, evLost: 0, net: 0, evN: 0, optEV: 0, youEV: 0, by: { preflop: { n: 0, m: 0, lost: 0 }, flop: { n: 0, m: 0, lost: 0 }, river: { n: 0, m: 0, lost: 0 } }, log: [] });
 let settings, stats;
 
 // ---------- workers ----------
@@ -365,6 +366,9 @@ function grade(h, d, ana) {
   d.ana = ana; d.best = b; d.loss = loss;
   d.verdict = loss < 1e-9 ? 'best' : loss <= thr ? 'close' : 'mistake';
   if (ana.dead.length) d.baseBest = best(ana.base.options);
+  // Per hand: the value of perfect play from the deal (with the known cards), and what this hand's choices gave up.
+  if (d.street === 'preflop') h.v0 = o[b];
+  h.lost = (h.lost || 0) + loss;
   stats.decisions++; stats.evLost += loss;
   const s = stats.by[d.street]; s.n++; s.lost += loss;
   if (d.verdict === 'best') stats.best++; else if (d.verdict === 'close') stats.close++;
@@ -382,7 +386,14 @@ function grade(h, d, ana) {
     stats.log.unshift(e);
     stats.log = stats.log.slice(0, 20);
   }
+  countEV(h);
   save(); if (h === hand) render(); else renderStats();
+}
+// Grading waits for each decision's analysis, which can finish after the hand settles, so the hand's EV is added once
+// it is settled and every decision is graded, whichever comes last.
+function countEV(h) {
+  if (h.evCounted || h.street !== 'done' || h.v0 == null || h.decisions.some(d => !d.verdict)) return;
+  h.evCounted = true; stats.evN++; stats.optEV += h.v0; stats.youEV += h.v0 - h.lost;
 }
 function settle() {
   const h = hand; h.street = 'done';
@@ -394,7 +405,11 @@ function settle() {
   else if (pv < dv) { net = -h.play - (qual ? 1 : 0) - 1; parts = `Play −${h.play}, ante ${qual ? '−1' : 'push (dealer didn’t open)'}, blind −1.`; }
   else { net = 0; parts = 'Tie: everything pushes.'; }
   h.result = { net, parts, pname: CAT_NAMES[catOf(pv)], dname: CAT_NAMES[catOf(dv)], qual, win: pv > dv, tie: pv === dv };
-  stats.hands++; stats.net += net; save();
+  stats.hands++; stats.net += net;
+  // Your expected result for the hand is perfect play's value minus what your choices gave up; counted only for hands
+  // that recorded it (stats from older versions have none).
+  countEV(h);
+  save();
 }
 function save() { store.set('stats', stats); store.set('settings', settings); }
 
@@ -498,8 +513,11 @@ function decisionPrompt(st) {
 function renderStats() {
   const s = stats, acc = s.decisions ? (100 * (s.best + s.close) / s.decisions).toFixed(1) + '%' : '–';
   const perHand = s.hands ? (s.evLost / s.hands).toFixed(3) : '–';
-  $('#quick').innerHTML = `<div><b>${acc}</b><span>accuracy</span></div><div><b>${perHand}</b><span>EV lost/hand</span></div><div><b>${s.net > 0 ? '+' : ''}${s.net}</b><span>net units</span></div>`;
-  $('#big').innerHTML = [[s.hands, 'hands played'], [s.decisions, 'decisions'], [s.mistakes, 'mistakes'], [s.evLost.toFixed(2), 'antes of EV lost']].map(([v, l]) => `<div><b>${v}</b><span>${l}</span></div>`).join('');
+  const pct = v => s.evN ? (v >= 0 ? '+' : '−') + Math.abs(100 * v / s.evN).toFixed(1) + '%' : '–';
+  const you = pct(s.youEV), opt = pct(s.optEV), gap = s.evN ? '−' + Math.abs(100 * (s.optEV - s.youEV) / s.evN).toFixed(1) + '%' : '–';
+  $('#quick').innerHTML = `<div><b>${acc}</b><span>accuracy</span></div><div><b>${you}</b><span>your EV/hand</span></div><div><b>${opt}</b><span>optimal</span></div>`;
+  $('#big').innerHTML = [[you, 'your EV per hand'], [opt, 'optimal EV per hand'], [gap, 'lost to mistakes'], [`${s.net > 0 ? '+' : ''}${s.net}`, 'net units won'], [acc, 'accuracy'], [s.hands, 'hands played'], [s.mistakes, 'mistakes'], [s.evLost.toFixed(2), 'antes of EV lost']].map(([v, l]) => `<div><b>${v}</b><span>${l}</span></div>`).join('')
+    + `<p class="note">EV per hand is a share of the ante. Optimal is what perfect play would expect from the hands you were dealt and the cards you knew: the house edge for your hands. Yours is optimal minus what your choices gave up. Both leave out luck, unlike net units.${s.evN < s.hands ? ` Counted over the ${s.evN} hands since this was added.` : ''}</p>`;
   $('#streets').innerHTML = ['preflop', 'flop', 'river'].map(k => { const b = s.by[k], r = b.n ? b.m / b.n : 0; return `<div class="street"><span>${k === 'river' ? 'River' : STREET[k]}</span><span class="bar"><i style="width:${r * 100}%"></i></span><span>${b.m}/${b.n} · −${b.lost.toFixed(2)}</span></div>`; }).join('');
   $('#log').innerHTML = s.log.length ? s.log.map(logEntry).join('') : '<li class="empty" style="background:none;display:block;padding:0">No mistakes yet. Ones you make land here, with a replay button.</li>';
 }
