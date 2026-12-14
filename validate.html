@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html><head><title>validate</title></head><body><pre id="s">loading</pre><pre id="o"></pre>
+<script src="model.js"></script>
+<script>
+// Compares the additive card-removal model with a direct simulation for random hands and random known-card sets.
+const KS = [1, 2, 4, 8, 12], N = +(new URLSearchParams(location.search).get('N') || 24), F = 6000, R = 48;
+const nW = navigator.hardwareConcurrency || 8, workers = [], pend = new Map();
+let mid = 0;
+for (let i = 0; i < nW; i++) { const w = new Worker('engine.js'); w.onmessage = e => { pend.get(e.data.id)(e.data.res); pend.delete(e.data.id); }; workers.push(w); }
+const job = (m, i) => new Promise(r => { const id = ++mid; pend.set(id, r); workers[i % nW].postMessage(Object.assign({ id }, m)); });
+async function mc(hole, dead) {
+  const chunk = F / nW, parts = await Promise.all(workers.map((_, i) => job({ type: 'preflop', hole, dead, F: chunk, R }, i)));
+  const a = { F: 0, s4: 0, s3: 0, sC: 0, sD: 0, sDD: 0 }; parts.forEach(p => { for (const k in a) a[k] += p[k]; });
+  const md = a.sD / a.F;
+  return { raise4: a.s4 / a.F, check: a.sC / a.F, se: Math.sqrt((a.sDD / a.F - md * md) / a.F) };
+}
+(async () => {
+  const BASE = await (await fetch('preflop_table.json')).json(), REM = await (await fetch('removal_table.json')).json();
+  const rows = [];
+  for (const k of KS) for (let t = 0; t < N; t++) {
+    const d = [...Array(52).keys()]; for (let i = 0; i < 2 + k; i++) { const x = i + Math.floor(Math.random() * (52 - i)); [d[i], d[x]] = [d[x], d[i]]; }
+    const hole = d.slice(0, 2), dead = d.slice(2, 2 + k);
+    const sim = await mc(hole, dead), m1 = preflopModel(hole, dead, BASE, REM, 1), ms = preflopModel(hole, dead, BASE, REM);
+    rows.push({ k, cls: handClass(hole), sim, m1, ms });
+    document.getElementById('s').textContent = rows.length + '/' + KS.length * N;
+  }
+  const lines = ['k  | model        | mean |err| r4  check  (r4-check) | max |err| (r4-check) | decision disagreements (sim gap > 2se)'];
+  for (const k of KS) for (const key of ['m1', 'ms']) {
+    const rs = rows.filter(r => r.k === k);
+    const e4 = rs.map(r => Math.abs(r[key].raise4 - r.sim.raise4)), ec = rs.map(r => Math.abs(r[key].check - r.sim.check));
+    const ed = rs.map(r => Math.abs((r[key].raise4 - r[key].check) - (r.sim.raise4 - r.sim.check)));
+    const dis = rs.filter(r => Math.abs(r.sim.raise4 - r.sim.check) > 2 * r.sim.se && Math.sign(r.sim.raise4 - r.sim.check) !== Math.sign(r[key].raise4 - r[key].check)).length;
+    const mean = a => (a.reduce((x, y) => x + y, 0) / a.length).toFixed(4);
+    lines.push(`${String(k).padEnd(2)} | ${key === 'm1' ? 'plain sum   ' : 'x 49/(50-k) '} | ${mean(e4)} ${mean(ec)} ${mean(ed)} | ${Math.max(...ed).toFixed(4)} | ${dis}/${rs.length}  (sim se ~${mean(rs.map(r => r.sim.se))})`);
+  }
+  document.getElementById('o').textContent = lines.join('\n');
+  await fetch('/save/validation.json', { method: 'POST', body: JSON.stringify({ summary: lines, rows }) });
+})();
+</script></body></html>

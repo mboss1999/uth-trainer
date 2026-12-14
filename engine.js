@@ -186,6 +186,82 @@ function summarizeAcc(a) {
   return { street: 'preflop', exact: false, samples: a.F, options: { raise4: a.s4 / a.F, raise3: a.s3 / a.F, check: a.sC / a.F }, se: Math.sqrt(v / a.F) };
 }
 
+// ---------- card-removal precompute ----------
+// One pass over flops [from, to) gives the preflop EVs both with no known cards and, for every single card c,
+// with c known to be dead. Knowing c is the same as conditioning on c not being dealt, so each runout and each
+// dealer hand is reused: counts for "c dead" are the totals minus the dealer hands that hold c, and decisions on
+// the flop and river are re-optimised per card.
+var PER = new Float64Array(260);
+function dealerCountsPer(board, pv, rem, n) {
+  var one = 0, two = 0, three = 0, four = 0, s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+  for (var i = 0; i < 5; i++) {
+    var c = board[i], b = 1 << (c >> 2);
+    four |= three & b; three |= two & b; two |= one & b; one |= b;
+    var su = c & 3; if (su === 0) s0 |= b; else if (su === 1) s1 |= b; else if (su === 2) s2 |= b; else s3 |= b;
+  }
+  for (i = 0; i < n; i++) { var q = rem[i] * 5; PER[q] = PER[q + 1] = PER[q + 2] = PER[q + 3] = PER[q + 4] = 0; }
+  OUT[0] = OUT[1] = OUT[2] = OUT[3] = OUT[4] = 0;
+  for (i = 0; i < n - 1; i++) {
+    var ci = rem[i], bi = 1 << (ci >> 2), pi = ci * 5;
+    var f1 = four | (three & bi), t1 = three | (two & bi), w1 = two | (one & bi), o1 = one | bi;
+    var a0 = s0, a1 = s1, a2 = s2, a3 = s3, si = ci & 3;
+    if (si === 0) a0 |= bi; else if (si === 1) a1 |= bi; else if (si === 2) a2 |= bi; else a3 |= bi;
+    for (var j = i + 1; j < n; j++) {
+      var cj = rem[j], bj = 1 << (cj >> 2);
+      var e0 = a0, e1 = a1, e2 = a2, e3 = a3, sj = cj & 3;
+      if (sj === 0) e0 |= bj; else if (sj === 1) e1 |= bj; else if (sj === 2) e2 |= bj; else e3 |= bj;
+      var dv = finish(o1 | bj, w1 | (o1 & bj), t1 | (w1 & bj), f1 | (t1 & bj), e0, e1, e2, e3);
+      var k = pv > dv ? (dv >= CAT ? 0 : 1) : pv < dv ? (dv >= CAT ? 2 : 3) : 4;
+      OUT[k]++; PER[pi + k]++; PER[cj * 5 + k]++;
+    }
+  }
+}
+function newRemAcc() { var z = function () { return new Float64Array(52); }; return { base: newAcc(), n: z(), s4: z(), s3: z(), sC: z() }; }
+function preflopRemoval(hole, R, from, to) {
+  var deck = deckWithout(hole), n = deck.length, acc = newRemAcc(), idx = 0, rnd = Math.random;
+  var A2 = new Float64Array(52), AC = new Float64Array(52), AN = new Float64Array(52), B2 = new Float64Array(52), BC = new Float64Array(52), BN = new Float64Array(52), S4 = new Float64Array(52), S3 = new Float64Array(52), SN = new Float64Array(52);
+  var half = R >> 1, board = [0, 0, 0, 0, 0], rem = new Int32Array(52);
+  for (var fa = 0; fa < n - 2; fa++) for (var fb = fa + 1; fb < n - 1; fb++) for (var fc = fb + 1; fc < n; fc++, idx++) {
+    if (idx < from || idx >= to) continue;
+    var pool = [deck[fa], deck[fb], deck[fc]];
+    for (var k = 0; k < n; k++) if (k !== fa && k !== fb && k !== fc) pool.push(deck[k]);
+    board[0] = pool[0]; board[1] = pool[1]; board[2] = pool[2];
+    A2.fill(0); AC.fill(0); AN.fill(0); B2.fill(0); BC.fill(0); BN.fill(0); S4.fill(0); S3.fill(0); SN.fill(0);
+    var bA = [0, 0, 0], bB = [0, 0, 0], b4 = 0, b3 = 0;
+    for (var r = 0; r < R; r++) {
+      for (k = 3; k < 5; k++) { var x = k + Math.floor(rnd() * (n - k)); var t = pool[k]; pool[k] = pool[x]; pool[x] = t; }
+      board[3] = pool[3]; board[4] = pool[4];
+      var m = n - 5; for (k = 0; k < m; k++) rem[k] = pool[k + 5];
+      var pv = evalCards([hole[0], hole[1], board[0], board[1], board[2], board[3], board[4]]), B = blindPay(pv);
+      dealerCountsPer(board, pv, rem, m);
+      var W = OUT[0], Wn = OUT[1], L = OUT[2], Ln = OUT[3], N = W + Wn + L + Ln + OUT[4];
+      var a = (W * (1 + B) + Wn * B - 2 * L - Ln) / N, b = (W + Wn - L - Ln) / N, hA = r < half;
+      var h = hA ? bA : bB; h[0] += a + 2 * b; h[1] += Math.max(a + b, -2); h[2]++; b4 += a + 4 * b; b3 += a + 3 * b;
+      for (k = 0; k < m; k++) {
+        var c = rem[k], q = c * 5;
+        var w = W - PER[q], wn = Wn - PER[q + 1], l = L - PER[q + 2], ln = Ln - PER[q + 3], nn = N - PER[q] - PER[q + 1] - PER[q + 2] - PER[q + 3] - PER[q + 4];
+        var ac = (w * (1 + B) + wn * B - 2 * l - ln) / nn, bc = (w + wn - l - ln) / nn;
+        if (hA) { A2[c] += ac + 2 * bc; AC[c] += Math.max(ac + bc, -2); AN[c]++; } else { B2[c] += ac + 2 * bc; BC[c] += Math.max(ac + bc, -2); BN[c]++; }
+        S4[c] += ac + 4 * bc; S3[c] += ac + 3 * bc; SN[c]++;
+      }
+    }
+    // no known card
+    var r2A = bA[0] / bA[2], chA = bA[1] / bA[2], r2B = bB[0] / bB[2], chB = bB[1] / bB[2];
+    var val = 0.5 * (0.5 * ((r2A >= chA ? r2B : chB) + (r2B >= chB ? r2A : chA)) + Math.max((bA[0] + bB[0]) / R, (bA[1] + bB[1]) / R));
+    var e4 = b4 / R, ba = acc.base, d = e4 - val;
+    ba.F++; ba.s4 += e4; ba.s3 += b3 / R; ba.sC += val; ba.sD += d; ba.sDD += d * d;
+    // each possible known card (not in the flop)
+    for (k = 3; k < n; k++) {
+      c = pool[k];
+      if (!AN[c] || !BN[c]) continue;
+      r2A = A2[c] / AN[c]; chA = AC[c] / AN[c]; r2B = B2[c] / BN[c]; chB = BC[c] / BN[c];
+      val = 0.5 * (0.5 * ((r2A >= chA ? r2B : chB) + (r2B >= chB ? r2A : chA)) + Math.max((A2[c] + B2[c]) / (AN[c] + BN[c]), (AC[c] + BC[c]) / (AN[c] + BN[c])));
+      acc.n[c]++; acc.s4[c] += S4[c] / SN[c]; acc.s3[c] += S3[c] / SN[c]; acc.sC[c] += val;
+    }
+  }
+  return acc;
+}
+
 if (typeof self !== 'undefined' && typeof window === 'undefined') {
   self.onmessage = function (e) {
     var m = e.data, res;
@@ -193,6 +269,7 @@ if (typeof self !== 'undefined' && typeof window === 'undefined') {
     else if (m.type === 'flop') res = analyzeFlop(m.hole, m.board, m.dead);
     else if (m.type === 'preflop') res = preflopSample(m.hole, m.dead, m.F, m.R);
     else if (m.type === 'preflopEnum') res = preflopEnum(m.hole, m.dead, m.R, m.from, m.to);
+    else if (m.type === 'preflopRemoval') res = preflopRemoval(m.hole, m.R, m.from, m.to);
     self.postMessage({ id: m.id, res: res });
   };
 }

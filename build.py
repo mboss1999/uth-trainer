@@ -7,7 +7,9 @@ src = (d / 'app.src.html').read_text()
 engine = (d / 'engine.js').read_text()
 table = json.loads((d / 'preflop_table.json').read_text())
 assert len(table) == 169
-page = src.replace('/*ENGINE*/', engine).replace('/*TABLE*/', json.dumps(table, separators=(',', ':')))
+removal = (d / 'removal_table.json').read_text().strip()
+model = (d / 'model.js').read_text()
+page = src.replace('/*ENGINE*/', engine).replace('/*TABLE*/', json.dumps(table, separators=(',', ':'))).replace('/*REMOVAL*/', removal).replace('/*MODEL*/', model)
 (d / 'index.html').write_text(page)
 
 head = '''<meta name="theme-color" content="#0b3324">
