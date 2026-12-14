@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html><head><title>precompute</title></head><body><pre id="s">starting</pre><pre id="o"></pre>
+<script>
+const R = 'AKQJT98765432';
+const RR = +(new URLSearchParams(location.search).get('R') || 48), NF = 19600;
+const classes = [];
+for (let i = 0; i < 13; i++) for (let j = i; j < 13; j++) {
+  const hi = 12 - i, lo = 12 - j;
+  if (i === j) classes.push({ name: R[i] + R[j], hole: [hi * 4, hi * 4 + 1], combos: 6 });
+  else { classes.push({ name: R[i] + R[j] + 's', hole: [hi * 4, lo * 4], combos: 4 }); classes.push({ name: R[i] + R[j] + 'o', hole: [hi * 4, lo * 4 + 1], combos: 12 }); }
+}
+const CH = 4900; // flops per job
+const jobs = [];
+classes.forEach((c, ci) => { for (let k = 0; k < NF / CH; k++) jobs.push([ci, k * CH]); });
+const acc = classes.map(() => ({ F: 0, s4: 0, s3: 0, sC: 0, sD: 0, sDD: 0 }));
+let done = 0, next = 0, id = 0;
+const t0 = performance.now();
+const nW = navigator.hardwareConcurrency || 8;
+for (let w = 0; w < nW; w++) {
+  const wk = new Worker('engine.js');
+  const give = () => { if (next >= jobs.length) return; const [ci, from] = jobs[next++]; wk.ci = ci; wk.postMessage({ type: 'preflopEnum', id: id++, hole: classes[ci].hole, dead: [], R: RR, from, to: from + CH }); };
+  wk.onmessage = e => {
+    const a = e.data.res, t = acc[wk.ci]; for (const k in t) t[k] += a[k];
+    done++; document.getElementById('s').textContent = done + '/' + jobs.length + ' ' + ((performance.now() - t0) / 1000).toFixed(0) + 's';
+    if (done === jobs.length) finish(); else give();
+  };
+  give();
+}
+function finish() {
+  const out = {}; let he = 0, tot = 0;
+  classes.forEach((c, i) => {
+    const a = acc[i], md = a.sD / a.F, v = a.sDD / a.F - md * md;
+    const r4 = a.s4 / a.F, ch = a.sC / a.F, se = Math.sqrt(Math.max(0, v) / a.F);
+    out[c.name] = [+r4.toFixed(4), +(a.s3 / a.F).toFixed(4), +ch.toFixed(4), +se.toFixed(4)];
+    he += c.combos * Math.max(r4, ch); tot += c.combos;
+  });
+  document.getElementById('o').textContent = 'EV per hand: ' + (he / tot).toFixed(5) + '\n' + JSON.stringify(out);
+}
+</script></body></html>
